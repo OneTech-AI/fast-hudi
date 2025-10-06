@@ -26,6 +26,7 @@ import org.apache.hudi.common.table.log.block.HoodieDeleteBlock;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.common.table.read.BufferedRecord;
 
 import java.io.IOException;
 import java.io.Serializable;
@@ -98,12 +99,12 @@ public interface HoodieFileGroupRecordBuffer<T> {
   /**
    * @return An iterator on the log records.
    */
-  Iterator<Pair<Option<T>, Map<String, Object>>> getLogRecordIterator();
+  Iterator<BufferedRecord<T>> getLogRecordIterator();
 
   /**
    * @return The underlying data stored in the buffer.
    */
-  Map<Serializable, Pair<Option<T>, Map<String, Object>>> getLogRecords();
+  Map<Serializable, BufferedRecord<T>> getLogRecords();
 
   /**
    * Link the base file iterator for consequential merge.

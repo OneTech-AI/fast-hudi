@@ -97,16 +97,19 @@ public class KeyBasedFileGroupRecordBuffer<T> extends FileGroupRecordBuffer<T> {
 
   @Override
   public void processNextDataRecord(T record, Map<String, Object> metadata, Serializable recordKey) throws IOException {
-    Pair<Option<T>, Map<String, Object>> existingRecordMetadataPair = records.get(recordKey);
-    Option<Pair<Option<T>, Map<String, Object>>> mergedRecordAndMetadata =
-        doProcessNextDataRecord(record, metadata, existingRecordMetadataPair);
+    BufferedRecord<T> existingBufferedRecord = records.get(recordKey);
+    Option<BufferedRecord<T>> mergedRecordAndMetadata =
+        doProcessNextDataRecord(record, metadata, existingBufferedRecord);
 
     if (mergedRecordAndMetadata.isPresent()) {
-      records.put(recordKey, Pair.of(
-          mergedRecordAndMetadata.get().getLeft().isPresent()
-              ? Option.ofNullable(readerContext.seal(mergedRecordAndMetadata.get().getLeft().get()))
+      BufferedRecord<T> buffered = mergedRecordAndMetadata.get();
+      BufferedRecord<T> sealedBuffered = new BufferedRecord<>(
+          buffered.getRecordData().isPresent()
+              ? Option.ofNullable(readerContext.seal(buffered.getRecordData().get()))
               : Option.empty(),
-          mergedRecordAndMetadata.get().getRight()));
+          buffered.getMetadata(),
+          buffered.getCachedOrderingValue());
+      records.put(recordKey, sealedBuffered);
     }
   }
 
@@ -122,12 +125,14 @@ public class KeyBasedFileGroupRecordBuffer<T> extends FileGroupRecordBuffer<T> {
 
   @Override
   public void processNextDeletedRecord(DeleteRecord deleteRecord, Serializable recordKey) {
-    Pair<Option<T>, Map<String, Object>> existingRecordMetadataPair = records.get(recordKey);
-    Option<DeleteRecord> recordOpt = doProcessNextDeletedRecord(deleteRecord, existingRecordMetadataPair);
+    BufferedRecord<T> existingBufferedRecord = records.get(recordKey);
+    Option<DeleteRecord> recordOpt = doProcessNextDeletedRecord(deleteRecord, existingBufferedRecord);
     if (recordOpt.isPresent()) {
-      records.put(recordKey, Pair.of(Option.empty(), readerContext.generateMetadataForRecord(
+      Map<String, Object> deleteMetadata = readerContext.generateMetadataForRecord(
           (String) recordKey, recordOpt.get().getPartitionPath(),
-          getOrderingValue(readerContext, recordOpt.get()))));
+          getOrderingValue(readerContext, recordOpt.get()));
+      Comparable orderingValue = getOrComputeOrderingValue(Option.empty(), deleteMetadata);
+      records.put(recordKey, new BufferedRecord<>(Option.empty(), deleteMetadata, orderingValue));
     }
   }
 
@@ -152,7 +157,7 @@ public class KeyBasedFileGroupRecordBuffer<T> extends FileGroupRecordBuffer<T> {
 
   protected boolean hasNextBaseRecord(T baseRecord) throws IOException {
     String recordKey = readerContext.getRecordKey(baseRecord, readerSchema);
-    Pair<Option<T>, Map<String, Object>> logRecordInfo = records.remove(recordKey);
+    BufferedRecord<T> logRecordInfo = records.remove(recordKey);
     return hasNextBaseRecord(baseRecord, logRecordInfo);
   }
 
