@@ -49,6 +49,7 @@ import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.CloseableMappingIterator;
 import org.apache.hudi.common.util.collection.ExternalSpillableMap;
 import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.common.table.read.BufferedRecord;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.internal.schema.InternalSchema;
 import org.apache.hudi.internal.schema.action.InternalSchemaMerger;
@@ -89,7 +90,7 @@ public abstract class FileGroupRecordBuffer<T> implements HoodieFileGroupRecordB
   protected final Option<HoodieRecordMerger> recordMerger;
   protected final Option<String> payloadClass;
   protected final TypedProperties props;
-  protected final ExternalSpillableMap<Serializable, Pair<Option<T>, Map<String, Object>>> records;
+  protected final ExternalSpillableMap<Serializable, BufferedRecord<T>> records;
   protected final HoodieReadStats readStats;
   protected final boolean shouldCheckCustomDeleteMarker;
   protected final boolean shouldCheckBuiltInDeleteMarker;
@@ -207,7 +208,7 @@ public abstract class FileGroupRecordBuffer<T> implements HoodieFileGroupRecordB
   }
 
   @Override
-  public Map<Serializable, Pair<Option<T>, Map<String, Object>>> getLogRecords() {
+  public Map<Serializable, BufferedRecord<T>> getLogRecords() {
     return records;
   }
 
@@ -221,7 +222,7 @@ public abstract class FileGroupRecordBuffer<T> implements HoodieFileGroupRecordB
   }
 
   @Override
-  public Iterator<Pair<Option<T>, Map<String, Object>>> getLogRecordIterator() {
+  public Iterator<BufferedRecord<T>> getLogRecordIterator() {
     return records.values().iterator();
   }
 
@@ -235,25 +236,25 @@ public abstract class FileGroupRecordBuffer<T> implements HoodieFileGroupRecordB
    *
    * @param newRecord                  The new incoming record
    * @param metadata                   The metadata
-   * @param existingRecordMetadataPair The existing record metadata pair
+   * @param existingRecord The existing buffered record
    *
-   * @return The pair of the record that needs to be updated with and its metadata,
+   * @return The BufferedRecord containing the record that needs to be updated and its metadata,
    * returns empty to skip the update.
    */
-  protected Option<Pair<Option<T>, Map<String, Object>>> doProcessNextDataRecord(T newRecord,
+  protected Option<BufferedRecord<T>> doProcessNextDataRecord(T newRecord,
                                                                                  Map<String, Object> metadata,
-                                                                                 Pair<Option<T>, Map<String, Object>> existingRecordMetadataPair)
+                                                                                 BufferedRecord<T> existingRecord)
       throws IOException {
     totalLogRecords++;
-    if (existingRecordMetadataPair != null) {
+    if (existingRecord != null) {
       if (enablePartialMerging) {
         // TODO(HUDI-7843): decouple the merging logic from the merger
         //  and use the record merge mode to control how to merge partial updates
         // Merge and store the combined record
         Option<Pair<HoodieRecord, Schema>> combinedRecordAndSchemaOpt = recordMerger.get().partialMerge(
             readerContext.constructHoodieRecord(
-                existingRecordMetadataPair.getLeft(), existingRecordMetadataPair.getRight()),
-            readerContext.getSchemaFromMetadata(existingRecordMetadataPair.getRight()),
+                existingRecord.getRecordOption(), existingRecord.getMetadata()),
+            readerContext.getSchemaFromMetadata(existingRecord.getMetadata()),
             readerContext.constructHoodieRecord(Option.of(newRecord), metadata),
             readerContext.getSchemaFromMetadata(metadata),
             readerSchema,
@@ -265,54 +266,58 @@ public abstract class FileGroupRecordBuffer<T> implements HoodieFileGroupRecordB
         HoodieRecord<T> combinedRecord = combinedRecordAndSchema.getLeft();
 
         // If pre-combine returns existing record, no need to update it
-        if (combinedRecord.getData() != existingRecordMetadataPair.getLeft().orElse(null)) {
-          return Option.of(Pair.of(
-              Option.ofNullable(combinedRecord.getData()),
-              readerContext.updateSchemaAndResetOrderingValInMetadata(metadata, combinedRecordAndSchema.getRight())));
+        if (combinedRecord.getData() != existingRecord.getRecordOption().orElse(null)) {
+          Map<String, Object> updatedMetadata = readerContext.updateSchemaAndResetOrderingValInMetadata(metadata, combinedRecordAndSchema.getRight());
+          return Option.of(new BufferedRecord<>(Option.ofNullable(combinedRecord.getData()), updatedMetadata));
         }
         return Option.empty();
       } else {
         switch (recordMergeMode) {
           case COMMIT_TIME_ORDERING:
-            return Option.of(Pair.of(Option.ofNullable(newRecord), metadata));
+            Comparable orderingValue = readerContext.getOrderingValue(Option.ofNullable(newRecord), metadata, readerSchema, orderingFieldName);
+            return Option.of(new BufferedRecord<>(Option.ofNullable(newRecord), metadata, orderingValue));
           case EVENT_TIME_ORDERING:
-            if (shouldKeepNewerRecord(existingRecordMetadataPair.getLeft(), existingRecordMetadataPair.getRight(), Option.ofNullable(newRecord), metadata)) {
-              return Option.of(Pair.of(Option.of(newRecord), metadata));
+            if (shouldKeepNewerRecord(existingRecord.getRecordOption(), existingRecord.getMetadata(), Option.ofNullable(newRecord), metadata)) {
+              Comparable orderingValue2 = readerContext.getOrderingValue(Option.ofNullable(newRecord), metadata, readerSchema, orderingFieldName);
+              return Option.of(new BufferedRecord<>(Option.of(newRecord), metadata, orderingValue2));
             }
             return Option.empty();
           case CUSTOM:
           default:
             // Merge and store the combined record
             if (payloadClass.isPresent()) {
-              if (existingRecordMetadataPair.getLeft().isEmpty()
-                  && shouldKeepNewerRecord(existingRecordMetadataPair.getLeft(), existingRecordMetadataPair.getRight(), Option.ofNullable(newRecord), metadata)) {
+              if (existingRecord.getRecordOption().isEmpty()
+                  && shouldKeepNewerRecord(existingRecord.getRecordOption(), existingRecord.getMetadata(), Option.ofNullable(newRecord), metadata)) {
                 // IMPORTANT:
                 // this is needed when the fallback HoodieAvroRecordMerger got used, the merger would
                 // return Option.empty when the old payload data is empty(a delete) and ignores its ordering value directly.
-                return Option.of(Pair.of(Option.of(newRecord), metadata));
+                Comparable orderingValue = readerContext.getOrderingValue(Option.ofNullable(newRecord), metadata, readerSchema, orderingFieldName);
+                return Option.of(new BufferedRecord<>(Option.of(newRecord), metadata, orderingValue));
               }
               Option<Pair<HoodieRecord, Schema>> combinedRecordAndSchemaOpt =
-                  getMergedRecord(existingRecordMetadataPair.getLeft(), existingRecordMetadataPair.getRight(), Option.of(newRecord), metadata);
+                  getMergedRecord(existingRecord.getRecordOption(), existingRecord.getMetadata(), Option.of(newRecord), metadata);
               if (combinedRecordAndSchemaOpt.isPresent()) {
                 T combinedRecordData = readerContext.convertAvroRecord((IndexedRecord) combinedRecordAndSchemaOpt.get().getLeft().getData());
                 // If pre-combine does not return existing record, update it
-                if (combinedRecordData != existingRecordMetadataPair.getLeft().orElse(null)) {
-                  return Option.of(Pair.of(Option.ofNullable(combinedRecordData), metadata));
+                if (combinedRecordData != existingRecord.getRecordOption().orElse(null)) {
+                  Comparable orderingValue = readerContext.getOrderingValue(Option.ofNullable(combinedRecordData), metadata, readerSchema, orderingFieldName);
+                  return Option.of(new BufferedRecord<>(Option.ofNullable(combinedRecordData), metadata, orderingValue));
                 }
               }
               return Option.empty();
             } else {
-              if (existingRecordMetadataPair.getLeft().isEmpty()
-                  && shouldKeepNewerRecord(existingRecordMetadataPair.getLeft(), existingRecordMetadataPair.getRight(), Option.ofNullable(newRecord), metadata)) {
+              if (existingRecord.getRecordOption().isEmpty()
+                  && shouldKeepNewerRecord(existingRecord.getRecordOption(), existingRecord.getMetadata(), Option.ofNullable(newRecord), metadata)) {
                 // IMPORTANT:
                 // this is needed when the fallback HoodieAvroRecordMerger got used, the merger would
                 // return Option.empty when the old payload data is empty(a delete) and ignores its ordering value directly.
-                return Option.of(Pair.of(Option.of(newRecord), metadata));
+                Comparable orderingValue = readerContext.getOrderingValue(Option.of(newRecord), metadata, readerSchema, orderingFieldName);
+                return Option.of(new BufferedRecord<>(Option.of(newRecord), metadata, orderingValue));
               }
               Option<Pair<HoodieRecord, Schema>> combinedRecordAndSchemaOpt = recordMerger.get().merge(
                   readerContext.constructHoodieRecord(
-                      existingRecordMetadataPair.getLeft(), existingRecordMetadataPair.getRight()),
-                  readerContext.getSchemaFromMetadata(existingRecordMetadataPair.getRight()),
+                      existingRecord.getRecordOption(), existingRecord.getMetadata()),
+                  readerContext.getSchemaFromMetadata(existingRecord.getMetadata()),
                   readerContext.constructHoodieRecord(Option.of(newRecord), metadata),
                   readerContext.getSchemaFromMetadata(metadata),
                   props);
@@ -325,8 +330,9 @@ public abstract class FileGroupRecordBuffer<T> implements HoodieFileGroupRecordB
               HoodieRecord<T> combinedRecord = combinedRecordAndSchema.getLeft();
 
               // If pre-combine returns existing record, no need to update it
-              if (combinedRecord.getData() != existingRecordMetadataPair.getLeft().orElse(null)) {
-                return Option.of(Pair.of(Option.ofNullable(combinedRecord.getData()), metadata));
+              if (combinedRecord.getData() != existingRecord.getRecordOption().orElse(null)) {
+                Comparable orderingValue = readerContext.getOrderingValue(Option.ofNullable(combinedRecord.getData()), metadata, readerSchema, orderingFieldName);
+                return Option.of(new BufferedRecord<>(Option.ofNullable(combinedRecord.getData()), metadata, orderingValue));
               }
               return Option.empty();
             }
@@ -337,7 +343,8 @@ public abstract class FileGroupRecordBuffer<T> implements HoodieFileGroupRecordB
       // NOTE: Record have to be cloned here to make sure if it holds low-level engine-specific
       //       payload pointing into a shared, mutable (underlying) buffer we get a clean copy of
       //       it since these records will be put into records(Map).
-      return Option.of(Pair.of(Option.ofNullable(newRecord), metadata));
+      Comparable orderingValue = readerContext.getOrderingValue(Option.ofNullable(newRecord), metadata, readerSchema, orderingFieldName);
+      return Option.of(new BufferedRecord<>(Option.ofNullable(newRecord), metadata, orderingValue));
     }
   }
 
@@ -345,24 +352,26 @@ public abstract class FileGroupRecordBuffer<T> implements HoodieFileGroupRecordB
    * Merge a delete record with another record (data, or delete).
    *
    * @param deleteRecord               The delete record
-   * @param existingRecordMetadataPair The existing record metadata pair
+   * @param existingRecord The existing buffered record
    *
    * @return The option of new delete record that needs to be updated with.
    */
   protected Option<DeleteRecord> doProcessNextDeletedRecord(DeleteRecord deleteRecord,
-                                                            Pair<Option<T>, Map<String, Object>> existingRecordMetadataPair) {
+                                                            BufferedRecord<T> existingRecord) {
     totalLogRecords++;
-    if (existingRecordMetadataPair != null) {
+    if (existingRecord != null) {
       switch (recordMergeMode) {
         case COMMIT_TIME_ORDERING:
           return Option.of(deleteRecord);
         case EVENT_TIME_ORDERING:
         case CUSTOM:
         default:
-          Comparable existingOrderingVal = readerContext.getOrderingValue(
-              existingRecordMetadataPair.getLeft(), existingRecordMetadataPair.getRight(), readerSchema,
-              orderingFieldName);
-          if (isDeleteRecordWithNaturalOrder(existingRecordMetadataPair.getLeft(), existingOrderingVal)) {
+          Comparable existingOrderingVal = existingRecord.getOrderingValue() != null ? 
+              existingRecord.getOrderingValue() : 
+              readerContext.getOrderingValue(
+                  existingRecord.getRecordOption(), existingRecord.getMetadata(), readerSchema,
+                  orderingFieldName);
+          if (isDeleteRecordWithNaturalOrder(existingRecord.getRecordOption(), existingOrderingVal)) {
             return Option.empty();
           }
           Comparable deleteOrderingVal = deleteRecord.getOrderingValue();
@@ -569,9 +578,15 @@ public abstract class FileGroupRecordBuffer<T> implements HoodieFileGroupRecordB
       record = readerContext.convertToAvroRecord(recordOption.get(), recordSchema);
     }
     HoodieKey hoodieKey = new HoodieKey((String) metadataMap.get(INTERNAL_META_RECORD_KEY), (String) metadataMap.get(INTERNAL_META_PARTITION_PATH));
+    // Get the ordering value from metadata if available, otherwise compute it
+    Comparable orderingVal;
+    if (metadataMap.containsKey(INTERNAL_META_ORDERING_FIELD)) {
+      orderingVal = (Comparable) metadataMap.get(INTERNAL_META_ORDERING_FIELD);
+    } else {
+      orderingVal = readerContext.getOrderingValue(recordOption, metadataMap, recordSchema, orderingFieldName);
+    }
     return new HoodieAvroRecord<>(hoodieKey,
-        HoodieRecordUtils.loadPayload(payloadClass.get(), new Object[] {record, readerContext.getOrderingValue(recordOption, metadataMap,
-            recordSchema, orderingFieldName)}, GenericRecord.class, Comparable.class), null);
+        HoodieRecordUtils.loadPayload(payloadClass.get(), new Object[] {record, orderingVal}, GenericRecord.class, Comparable.class), null);
   }
 
   private Schema getSchemaForAvroPayloadMerge(HoodieRecord record, Map<String, Object> infoMap) throws IOException {
@@ -581,12 +596,12 @@ public abstract class FileGroupRecordBuffer<T> implements HoodieFileGroupRecordB
     return readerContext.getSchemaFromMetadata(infoMap);
   }
 
-  protected boolean hasNextBaseRecord(T baseRecord, Pair<Option<T>, Map<String, Object>> logRecordInfo) throws IOException {
+  protected boolean hasNextBaseRecord(T baseRecord, BufferedRecord<T> logRecordInfo) throws IOException {
     Map<String, Object> metadata = readerContext.generateMetadataForRecord(
         baseRecord, readerSchema);
 
     if (logRecordInfo != null) {
-      Option<T> resultRecord = merge(Option.of(baseRecord), metadata, logRecordInfo.getLeft(), logRecordInfo.getRight());
+      Option<T> resultRecord = merge(Option.of(baseRecord), metadata, logRecordInfo.getRecordOption(), logRecordInfo.getMetadata());
       if (resultRecord.isPresent()) {
         // Updates
         nextRecord = readerContext.seal(resultRecord.get());
@@ -611,10 +626,10 @@ public abstract class FileGroupRecordBuffer<T> implements HoodieFileGroupRecordB
     }
 
     while (logRecordIterator.hasNext()) {
-      Pair<Option<T>, Map<String, Object>> nextRecordInfo = logRecordIterator.next();
+      BufferedRecord<T> nextRecordInfo = logRecordIterator.next();
       Option<T> resultRecord;
       resultRecord = merge(Option.empty(), Collections.emptyMap(),
-          nextRecordInfo.getLeft(), nextRecordInfo.getRight());
+          nextRecordInfo.getRecordOption(), nextRecordInfo.getMetadata());
       if (resultRecord.isPresent()) {
         nextRecord = readerContext.seal(resultRecord.get());
         readStats.incrementNumInserts();
